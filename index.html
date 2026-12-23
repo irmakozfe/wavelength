@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wavelength</title>
+<style>
+  :root { --ink:#22302b; --line:#d8d1c2; --a:#1f7a5c; --b:#b5472f; --team:var(--a); }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#f3efe6; color:var(--ink); font:17px/1.45 system-ui,sans-serif; }
+  main { max-width:680px; margin:0 auto; padding:16px 16px 40px; }
+  h1 { margin:0 0 10px; font-size:26px; text-align:center; }
+  input, textarea { font:inherit; color:inherit; padding:9px 11px; background:#fff;
+    border:1px solid var(--line); border-radius:8px; }
+  button { font:inherit; font-weight:600; padding:11px 18px; cursor:pointer; color:#fff;
+    background:var(--ink); border:2px solid var(--ink); border-radius:8px; }
+  button.alt { background:transparent; color:var(--ink); }
+  :focus-visible { outline:3px solid #e0a526; outline-offset:2px; }
+
+  .scores { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .score { display:flex; align-items:center; gap:8px; padding:6px 12px; background:#fffdf8;
+    border:2px solid var(--line); border-radius:12px; transition:border-color .5s; }
+  .score.active { border-color:var(--team); }
+  .score input { flex:1; min-width:0; padding:4px; border:0; background:transparent; font-weight:600; }
+  .score b { font-size:28px; }
+
+  #dial { display:block; width:100%; margin-top:14px; user-select:none; }
+  #dial.movable { cursor:grab; touch-action:none; }
+  #dial.dragging { cursor:grabbing; }
+  #rim, #hub { fill:var(--team); transition:fill .6s; }
+  #needle { transform-origin:200px 205px;
+    transition:transform .7s cubic-bezier(.3,1.5,.5,1), opacity .4s; }
+  .dragging #needle { transition:none; }
+  .peek #needle { opacity:.12; }
+  .hit { animation:pulse .5s ease-in-out 4 alternate; }
+  @keyframes pulse { to { fill:#fff; } }
+  @media (prefers-reduced-motion:reduce) { .hit { animation:none; } }
+
+  .ends { display:flex; justify-content:space-between; gap:20px; font-size:19px; font-weight:700; }
+  .ends span:last-child { text-align:right; }
+  #message { min-height:92px; margin-top:12px; text-align:center; }
+  h2 { margin:0; font-size:22px; color:var(--team); transition:color .6s; }
+  #message p { margin:4px 0 0; }
+  #clue { display:block; width:100%; margin:6px 0 14px; text-align:center;
+    font-size:21px; font-weight:700; }
+  #clue:read-only { background:transparent; border-color:transparent; }
+  #actions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; min-height:52px; }
+  details { margin-top:24px; }
+  details label { display:block; margin-top:10px; }
+  details textarea { display:block; width:100%; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Wavelength</h1>
+  <div class="scores">
+    <div class="score" id="box0"><input id="name0" maxlength="20" value="Team Grün" aria-label="Name von Team 1"><b id="score0">0</b></div>
+    <div class="score" id="box1"><input id="name1" maxlength="20" value="Team Ziegel" aria-label="Name von Team 2"><b id="score1">1</b></div>
+  </div>
+
+  <svg id="dial" viewBox="0 0 400 236" role="slider" tabindex="0"
+       aria-label="Zeiger" aria-valuemin="0" aria-valuemax="100">
+    <defs><clipPath id="upperHalf"><rect x="0" y="0" width="400" height="205"/></clipPath></defs>
+    <path id="rim" d="M8 205 A192 192 0 0 1 392 205 Z"/>
+    <path d="M20 205 A180 180 0 0 1 380 205 Z" fill="#efe8d8"/>
+    <g id="zones"></g>
+    <g id="fan" clip-path="url(#upperHalf)"></g>
+    <g id="needle">
+      <path d="M200 205 V75" stroke="#d4a017" stroke-width="8" stroke-linecap="round"/>
+      <ellipse cx="200" cy="60" rx="13" ry="21" fill="#d4a017"/>
+    </g>
+    <circle id="hub" cx="200" cy="205" r="27"/>
+    <circle cx="200" cy="205" r="9" fill="#fffdf8"/>
+  </svg>
+  <div class="ends"><span id="left"></span><span id="right"></span></div>
+
+  <div id="message" aria-live="polite"><h2 id="title"></h2><p id="info"></p></div>
+  <div id="actions"></div>
+
+  <details>
+    <summary>Einstellungen</summary>
+    <label>Punkte zum Sieg <input id="goal" type="number" min="3" max="50" value="10"></label>
+    <label>Eigene Karten (eine pro Zeile: links | rechts)
+      <textarea id="custom" rows="3" placeholder="Leichtes Fach | Schweres Fach"></textarea></label>
+  </details>
+</main>
+<script src="cards.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const dial = $("dial"), CX = 200, CY = 205;
+const SLATS = 12;            // Anzahl der Fächerlamellen
+const FAN_DURATION = 1200;   // Dauer der Fächeranimation in ms
+let scores = [0, 1], team = 0, phase = "closing", target = 50, guess = 50;
+let deck = [], result = { points: 0, bonus: false };
+let fanOpen = 1;             // 0 = verdeckt das Ziel, 1 = zusammengeklappt
+
+const teamName = i => $("name" + i).value.trim() || `Team ${i + 1}`;
+
+/* ---------- Skala und Ziel zeichnen ---------- */
+function wedge(from, to, r) {   // 0 = ganz links, 100 = ganz rechts
+  const p = v => {
+    const a = Math.PI * (1 - v / 100);
+    return `${CX + r * Math.cos(a)} ${CY - r * Math.sin(a)}`;
+  };
+  return `M${CX} ${CY} L${p(from)} A${r} ${r} 0 0 1 ${p(to)} Z`;
+}
+
+function drawZones() {
+  const colors = { 2: "#f2d58a", 3: "#eba95a", 4: "#e27a4b" };
+  $("zones").innerHTML = [2, 3, 4, 3, 2].map((score, i) => {
+    const start = target - 12.5 + i * 5;
+    const a = Math.PI * (1 - (start + 2.5) / 100);
+    return `<path d="${wedge(start, start + 5, 178)}" fill="${colors[score]}"/>
+      <text x="${CX + 154 * Math.cos(a)}" y="${CY - 154 * Math.sin(a) + 6}"
+        text-anchor="middle" font-size="17" font-weight="800">${score}</text>`;
+  }).join("");
+}
+
+function setGuess(value) {
+  guess = Math.min(100, Math.max(0, value));
+  $("needle").style.transform = `rotate(${guess * 1.8 - 90}deg)`;
+  dial.setAttribute("aria-valuenow", Math.round(guess));
+}
+
+/* ---------- Fächer ---------- */
+function createFan() {
+  const width = 100 / SLATS;
+  $("fan").innerHTML = Array.from({ length: SLATS }, (_, i) =>
+    `<path d="${wedge(i * width, (i + 1) * width, 180)}"
+      fill="${i % 2 ? "#bfd0bb" : "#d6e2d2"}" stroke="#8ba187" stroke-width="1.5"/>`
+  ).join("");
+  positionFan();
+}
+
+function positionFan() {
+  // Jede Lamelle dreht sich um die Mitte und verschwindet links unter der Grundlinie
+  [...$("fan").children].forEach((slat, i) => {
+    const angle = -(i + 1) * (180 / SLATS) * fanOpen;
+    slat.setAttribute("transform", `rotate(${angle} ${CX} ${CY})`);
+  });
+}
+
+function moveFan(goalValue) {   // 1 = öffnen, 0 = schließen
+  const startValue = fanOpen;
+  if (goalValue === 1) $("zones").style.visibility = "visible";
+  return new Promise(done => {
+    let startTime;
+    function frame(now) {
+      startTime ??= now;
+      const t = Math.min(1, (now - startTime) / FAN_DURATION);
+      const eased = t < .5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2;
+      fanOpen = startValue + (goalValue - startValue) * eased;
+      positionFan();
+      if (t < 1) return requestAnimationFrame(frame);
+      if (goalValue === 0) $("zones").style.visibility = "hidden";
+      done();
+    }
+    requestAnimationFrame(frame);
+  });
+}
+
+/* ---------- Karten ---------- */
+function drawCard() {
+  if (!deck.length) {
+    const custom = $("custom").value.split("\n")
+      .map(line => line.split("|").map(s => s.trim()))
+      .filter(c => c.length === 2 && c[0] && c[1]);
+    deck = [...CARDS, ...custom];
+    for (let i = deck.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [deck[i], deck[j]] = [deck[j], deck[i]];
+    }
+  }
+  const card = deck.pop();
+  $("left").textContent = "← " + card[0];
+  $("right").textContent = card[1] + " →";
+  fade($("left"));
+  fade($("right"));
+}
+
+/* ---------- Spielablauf ---------- */
+async function newRound() {
+  go("closing");
+  setGuess(50);
+  await moveFan(0);
+  target = 12.5 + Math.random() * 75;
+  drawZones();                 // neues Ziel erst bei geschlossenem Fächer
+  drawCard();
+  go("ready");
+}
+
+async function showTarget() {
+  go("opening");
+  await moveFan(1);
+  go("clue");
+}
+
+async function hideTarget() {
+  go("closing");
+  await moveFan(0);
+  go("guess");
+}
+
+async function reveal() {
+  go("opening");
+  await moveFan(1);
+  const d = Math.abs(guess - target);
+  const points = d <= 2.5 ? 4 : d <= 7.5 ? 3 : d <= 12.5 ? 2 : 0;
+  result = { points };
+  scores[team] += points;
+
+  if (points) {
+    const hit = Math.floor((guess - target + 12.5) / 5);
+    $("zones").querySelectorAll("path")[Math.min(4, hit)].classList.add("hit");
+    pop($("score" + team));
+  }
+  go("reveal");
+}
+
+function nextTurn() {
+  const goal = Number($("goal").value) || 10;
+  if (Math.max(...scores) >= goal && scores[0] !== scores[1]) return go("end");
+  // Wer 4 Punkte holt und trotzdem zurückliegt, ist noch einmal dran
+  if (!(result.points === 4 && scores[team] < scores[1 - team])) team = 1 - team;
+  newRound();
+}
+
+function newGame() {
+  scores = [0, 0];   // das zweite Team startet mit 1 Punkt Vorsprung
+  team = 0;
+  deck = [];
+  newRound();
+}
+
+/* ---------- Anzeige ---------- */
+const fade = el => el.animate(
+  [{ opacity: 0, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }], 350);
+const pop = el => el.animate(
+  [{ transform: "scale(1)" }, { transform: "scale(1.7)" }, { transform: "scale(1)" }], 600);
+const pointText = n => `+${n} ${n === 1 ? "Punkt" : "Punkte"}`;
+
+function go(next) {
+  phase = next;
+  render();
+  fade($("message"));
+}
+
+function render() {
+  const me = teamName(team), rival = teamName(1 - team);
+  const winner = scores[0] > scores[1] ? 0 : 1;
+  const active = phase === "end" ? winner : team;  document.documentElement.style.setProperty("--team", active ? "var(--b)" : "var(--a)");
+  for (const i of [0, 1]) {
+    $("score" + i).textContent = scores[i];
+    $("box" + i).classList.toggle("active", i === active);
+  }
+
+  const steps = {
+    closing: ["Einen Moment …", "Der Fächer schließt sich.", []],
+    opening: ["Achtung …", "Der Fächer öffnet sich.", []],
+    ready: [`${me} ist dran`,
+      "Eine Person gibt den Hinweis und schaut auf den Bildschirm. Alle anderen schauen weg.",
+      [["Fächer öffnen", showTarget]]],
+       clue: ["Nur für die Person mit dem Hinweis",
+      "Merk dir die Position und überleg dir einen Hinweis ohne Zahlen oder Wörter von der Karte. Schließ dann den Fächer.",
+      [["Fächer schließen", hideTarget], ["Andere Karte", drawCard, true]]],
+        guess: [`${me}, dreht den Zeiger`,
+      "Hört euch den Hinweis an und dreht den Zeiger. Öffnet den Fächer, wenn ihr euch einig seid.",
+      [["Fächer öffnen", reveal]]],
+    reveal: [result.points === 4 ? "Auf den Punkt!" : result.points ? "Knapp dran!" : "Daneben!",
+      `${me}: ${pointText(result.points)}.`,
+      [["Weiter", nextTurn]]],
+    end: [`${teamName(winner)} gewinnt!`, `Endstand: ${scores[0]} : ${scores[1]}`,
+      [["Neues Spiel", newGame]]]
+  };
+  const [title, info, buttons] = steps[phase];
+  $("title").textContent = title;
+  $("info").textContent = info;
+  $("actions").replaceChildren(...buttons.map(([text, action, alt]) => {
+    const b = document.createElement("button");
+    b.textContent = text;
+    b.onclick = action;
+    if (alt) b.className = "alt";
+    return b;
+  }));
+  dial.classList.toggle("peek", phase === "clue");
+  dial.classList.toggle("movable", phase === "guess");
+}
+
+/* ---------- Zeiger von Hand drehen ---------- */
+let lastAngle = 0;
+function pointerAngle(e) {
+  const box = dial.getBoundingClientRect(), scale = 400 / box.width;
+  return Math.atan2((e.clientY - box.top) * scale - CY,
+                    (e.clientX - box.left) * scale - CX) * 180 / Math.PI;
+}
+dial.addEventListener("pointerdown", e => {
+  if (phase !== "guess") return;
+  dial.setPointerCapture(e.pointerId);
+  dial.classList.add("dragging");
+  lastAngle = pointerAngle(e);
+});
+dial.addEventListener("pointermove", e => {
+  if (phase !== "guess" || !dial.hasPointerCapture(e.pointerId)) return;
+  const angle = pointerAngle(e);
+  let turn = angle - lastAngle;
+  if (turn > 180) turn -= 360;
+  if (turn < -180) turn += 360;
+  lastAngle = angle;
+  setGuess(guess + turn / 1.8);
+});
+dial.addEventListener("lostpointercapture", () => dial.classList.remove("dragging"));
+dial.addEventListener("keydown", e => {
+  const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+  if (phase === "guess" && step) { e.preventDefault(); setGuess(guess + step); }
+});
+
+$("name0").addEventListener("input", render);
+$("name1").addEventListener("input", render);
+$("custom").addEventListener("change", () => { deck = []; });
+
+createFan();
+newGame();
+</script>
+<!-- ========== Weihnachtsthema ========== -->
+<style>
+  :root { --a:#1f6b4a; --b:#b3262e; }
+  body { background:#14382d; padding:0 12px; }
+  main { margin:24px auto; background:#fffaf0; border-radius:18px; }
+
+  /* Fächer im Geschenkpapier-Look */
+  #fan path { fill:#f6ead6; stroke:#8f1d24; }
+  #fan path:nth-child(odd) { fill:#c0343b; }
+
+  /* Lichterkette */
+  .bulb { animation:twinkle 1.6s ease-in-out infinite alternate; }
+  @keyframes twinkle { from { opacity:.35; } to { opacity:1; } }
+
+  /* Schnee */
+  #snow { position:fixed; inset:0; overflow:hidden; pointer-events:none; }
+  #snow span { position:absolute; top:-40px; color:#a9cbdc;
+    animation:snowfall linear infinite; }
+  @keyframes snowfall {
+    to { transform:translate(var(--drift), calc(100vh + 80px)) rotate(360deg); }
+  }
+  #snow.off { display:none; }
+  #snowToggle { width:auto; }
+</style>
+
+<div id="snow" aria-hidden="true"></div>
+
+<script>
+// Titel und Teamnamen
+document.querySelector("h1").textContent = "Wavelength";
+$("name0").value = "Team ??";
+$("name1").value = "Team ??";
+render();
+
+// Lichterkette am Rand der Skala
+const bulbColors = ["#ffd45e", "#ff8a70", "#9fe0b4", "#a8dcf5"];
+$("fan").insertAdjacentHTML("afterend", "<g>" +
+  Array.from({ length: 17 }, (_, i) => {
+    const a = Math.PI * (1 - (i + 1) / 18);
+    return `<circle class="bulb" r="5" cx="${CX + 186 * Math.cos(a)}" cy="${CY - 186 * Math.sin(a)}"
+      fill="${bulbColors[i % 4]}" style="animation-delay:${-(i % 4) * 0.4}s"/>`;
+  }).join("") + "</g>");
+
+// Goldener Stern in der Mitte
+const starPoints = Array.from({ length: 10 }, (_, i) => {
+  const r = i % 2 ? 8 : 19, a = i * Math.PI / 5 - Math.PI / 2;
+  return `${CX + r * Math.cos(a)},${CY + r * Math.sin(a)}`;
+}).join(" ");
+$("hub").nextElementSibling.insertAdjacentHTML("afterend",
+  `<polygon points="${starPoints}" fill="#f2c14e"/>`);
+
+// Schneeflocken
+for (let i = 0; i < 35; i++) {
+  const flake = document.createElement("span");
+  const duration = 8 + Math.random() * 10;
+  flake.textContent = "❄";
+  flake.style.left = Math.random() * 100 + "%";
+  flake.style.fontSize = 10 + Math.random() * 16 + "px";
+  flake.style.opacity = 0.4 + Math.random() * 0.5;
+  flake.style.animationDuration = duration + "s";
+  flake.style.animationDelay = -Math.random() * duration + "s";
+  flake.style.setProperty("--drift", Math.random() * 120 - 60 + "px");
+  $("snow").append(flake);
+}
+
+// Schnee in den Einstellungen ein- und ausschalten
+document.querySelector("details").insertAdjacentHTML("beforeend",
+  `<label><input id="snowToggle" type="checkbox" checked style="display:inline"> Schnee anzeigen</label>`);
+$("snowToggle").addEventListener("change", e =>
+  $("snow").classList.toggle("off", !e.target.checked));
+</script>
+</body>
+</html>
